@@ -34,15 +34,17 @@ class MobileWorkerCubit extends Cubit<MobileWorkerState> {
   WorkerConfig? _config;
   int _cores = 1;
   int _lastProgress = 0;
-  DateTime? _lastHeartbeatAt;
-  int _lastHeartbeatProgress = 0;
+  DateTime? _chunkStartedAt;
+  int _activeChunkId = -1;
   bool _abortRequested = false;
   bool _handlingTask = false;
+  bool _abortAckSent = false;
 
   Future<void> connect(WorkerConfig config) async {
     if (state.status == MobileWorkerStatus.connecting) return;
     emit(state.copyWith(status: MobileWorkerStatus.connecting, message: 'Connecting to Coordinator...', clearPassword: true));
     _config = config;
+    _abortAckSent = false;
     _cores = Platform.numberOfProcessors.clamp(1, 16).toInt();
     try {
       await _messagesSubscription?.cancel();
@@ -63,16 +65,23 @@ class MobileWorkerCubit extends Cubit<MobileWorkerState> {
     _heartbeatTimer?.cancel();
     _heartbeatTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       if (!_repository.isConnected) return;
-      final now = DateTime.now();
-      final elapsed = _lastHeartbeatAt == null ? 1.0 : now.difference(_lastHeartbeatAt!).inMilliseconds / 1000;
-      final hps = elapsed <= 0 ? 0 : ((_lastProgress - _lastHeartbeatProgress) / elapsed).round();
-      _lastHeartbeatAt = now;
-      _lastHeartbeatProgress = _lastProgress;
-      final activeId = state.metrics.activeChunkId;
-      try {
-        _repository.send('HEARTBEAT $_cores $hps $activeId $_lastProgress');
-      } catch (_) {}
+      _sendHeartbeat(_currentHashesPerSecond());
     });
+  }
+
+  /// Average speed of the chunk being processed (candidates checked / seconds
+  /// since the chunk started). 0 while idle.
+  int _currentHashesPerSecond() {
+    final startedAt = _chunkStartedAt;
+    if (startedAt == null) return 0;
+    final seconds = DateTime.now().difference(startedAt).inMicroseconds / 1000000;
+    return seconds <= 0 ? 0 : (_lastProgress / seconds).round();
+  }
+
+  void _sendHeartbeat(int hashesPerSecond) {
+    try {
+      _repository.send('HEARTBEAT $_cores $hashesPerSecond $_activeChunkId $_lastProgress');
+    } catch (_) {}
   }
 
   void _handleMessage(String message) {
@@ -88,9 +97,10 @@ class MobileWorkerCubit extends Cubit<MobileWorkerState> {
       return;
     }
     if (message == 'ABORT') {
+      final sinceAbort = Stopwatch()..start();
       _abortRequested = true;
-      _searchEngine.cancel();
       _handlingTask = false;
+      _stopAndAcknowledgeAbort(sinceAbort);
       emit(state.copyWith(status: MobileWorkerStatus.connected, message: 'Search cancelled by Coordinator'));
       return;
     }
@@ -114,6 +124,23 @@ class MobileWorkerCubit extends Cubit<MobileWorkerState> {
     }
   }
 
+  /// Stops all local isolates, then reports how long the stop took so the
+  /// coordinator can verify the global-cancellation latency of this device.
+  Future<void> _stopAndAcknowledgeAbort(Stopwatch sinceAbort) async {
+    await _searchEngine.cancel();
+    sinceAbort.stop();
+    _sendAbortAck(sinceAbort.elapsedMilliseconds);
+  }
+
+  void _sendAbortAck(int elapsedMs) {
+    final config = _config;
+    if (_abortAckSent || config == null || !_repository.isConnected) return;
+    _abortAckSent = true;
+    try {
+      _repository.send('ABORT_ACK ${config.workerId} $elapsedMs');
+    } catch (_) {}
+  }
+
   Future<void> _runTask(String message) async {
     if (_handlingTask || _config == null) return;
     _handlingTask = true;
@@ -121,7 +148,8 @@ class MobileWorkerCubit extends Cubit<MobileWorkerState> {
     try {
       final task = WorkerTask.fromMessage(message);
       _lastProgress = 0;
-      _lastHeartbeatAt = DateTime.now();
+      _activeChunkId = task.id;
+      _chunkStartedAt = DateTime.now();
       final total = task.to - task.from;
       emit(state.copyWith(
         status: MobileWorkerStatus.working,
@@ -138,19 +166,22 @@ class MobileWorkerCubit extends Cubit<MobileWorkerState> {
         cores: _cores,
         onProgress: (checked) {
           _lastProgress = checked;
-          _lastHeartbeatAt = DateTime.now();
           emit(state.copyWith(metrics: WorkerMetrics(
             checked: checked,
             total: total,
             activeChunkId: task.id,
-            hashesPerSecond: 0,
+            hashesPerSecond: _currentHashesPerSecond(),
           )));
         },
       );
 
       if (!_repository.isConnected || _abortRequested) return;
+      // Report the chunk's measured speed before the result, like the Java
+      // worker does, so the coordinator can size the next chunk for this device.
+      _sendHeartbeat(_currentHashesPerSecond());
       if (found != null) {
         _repository.send('RESULT ${task.id} ${task.generation} FOUND $found');
+        _sendAbortAck(0);
         emit(state.copyWith(status: MobileWorkerStatus.completed, message: 'Password found: $found', passwordFound: found));
       } else {
         _repository.send('RESULT ${task.id} ${task.generation} NOTFOUND');
@@ -161,7 +192,8 @@ class MobileWorkerCubit extends Cubit<MobileWorkerState> {
     } finally {
       _handlingTask = false;
       _lastProgress = 0;
-      _lastHeartbeatProgress = 0;
+      _activeChunkId = -1;
+      _chunkStartedAt = null;
       if (_repository.isConnected && !_abortRequested && state.status != MobileWorkerStatus.completed) {
         try { _repository.send('READY'); } catch (_) {}
       }
