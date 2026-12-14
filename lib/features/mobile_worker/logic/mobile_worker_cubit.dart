@@ -7,7 +7,7 @@ import '../domain/entities/worker_config.dart';
 import '../domain/entities/worker_metrics.dart';
 import '../domain/entities/worker_task.dart';
 import '../domain/repo/mobile_worker_repository.dart';
-import '../domain/usecases/hash_search_engine.dart';
+import '../../../core/services/hash_search_engine.dart';
 import '../domain/usecases/connect_worker_use_case.dart';
 import '../domain/usecases/disconnect_worker_use_case.dart';
 import 'mobile_worker_state.dart';

@@ -5,7 +5,7 @@ import '../../features/mobile_worker/data/repo/mobile_worker_repository_impl.dar
 import '../../features/mobile_worker/domain/repo/mobile_worker_repository.dart';
 import '../../features/mobile_worker/domain/usecases/connect_worker_use_case.dart';
 import '../../features/mobile_worker/domain/usecases/disconnect_worker_use_case.dart';
-import '../../features/mobile_worker/domain/usecases/hash_search_engine.dart';
+import '../services/hash_search_engine.dart';
 import '../../features/mobile_worker/logic/mobile_worker_cubit.dart';
 import '../networking/tcp_client.dart';
 
